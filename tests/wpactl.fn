@@ -1,0 +1,149 @@
+package wpactl
+
+import linux
+import std.bytes
+import std.env
+import std.fs
+import std.text
+
+fn scratch(name String) String {
+    var base = "/tmp"
+    match env.Get("TMPDIR") {
+        Ok(found): match found {
+            Some(value): {
+                base = value
+            }
+            None: {}
+        }
+        Err(problem): {}
+    }
+    const dir = base + "/wpactl-" + name
+    // A folder left by an earlier run is cleared first.
+    discard fs.RemoveTree(dir, 1024, 8)
+    fs.CreateDirectory(dir) else {
+        panic("cannot create " + dir)
+    }
+    dir
+}
+
+fn answer(server i32, to String, message String) void {
+    linux.SendLocalTo(server, to, bytes.FromText(message)) else {
+        panic("cannot answer")
+    }
+}
+
+fn asked(server i32) String {
+    const got = linux.ReceiveLocalFrom(server, 512) else {
+        panic("nothing was asked")
+    }
+    const command = got.Data.Text() else {
+        panic("not text")
+    }
+    command
+}
+
+test "devices are the sockets with the prefix, without the clients" {
+    const dir = scratch("devices")
+    const wlan = linux.BindLocal(dir + "/wlan0") else {
+        panic("bind")
+    }
+    const p2p = linux.BindLocal(dir + "/p2p-dev-wlan0") else {
+        panic("bind")
+    }
+    const client = linux.BindLocal(dir + "/.nm-1-1") else {
+        panic("bind")
+    }
+    fs.WriteTextAtomic(dir + "/p2p-notes", "not a socket", 64) else {
+        panic("write")
+    }
+    const all = Devices(dir, "")
+    expect(all.Len() == 2 && all.At(0) == "p2p-dev-wlan0")
+    expect(all.At(1) == "wlan0")
+    const direct = Devices(dir, "p2p-dev-")
+    expect(direct.Len() == 1 && direct.At(0) == "p2p-dev-wlan0")
+    expect(Devices(dir + "/missing", "").Len() == 0)
+    linux.CloseDescriptor(wlan)
+    linux.CloseDescriptor(p2p)
+    linux.CloseDescriptor(client)
+}
+
+test "a request skips the events before its answer" {
+    const dir = scratch("request")
+    const server = linux.BindLocal(dir + "/wlan0") else {
+        panic("bind")
+    }
+    const madeControl = Open(dir, "wlan0", "test") else error {
+        panic(Describe(error))
+    }
+    var control = madeControl
+    expect(text.StartsWith(control.Local, dir + "/.test-"))
+    expect(control.Descriptor() > 2)
+    answer(server, control.Local, "<3>CTRL-EVENT-SCAN-STARTED ")
+    answer(server, control.Local, "OK\n")
+    control.Attach(1000) else error {
+        panic(Describe(error))
+    }
+    expect(asked(server) == "ATTACH")
+    answer(server, control.Local, "FAIL\n")
+    match control.Command("SCAN", 1000) {
+        Ok: panic("a refusal was taken as OK")
+        Err(error): expect(Describe(error) == "wpa_supplicant refused: FAIL")
+    }
+    expect(asked(server) == "SCAN")
+    answer(server, control.Local, "bssid / frequency\n")
+    const listed = control.Request("SCAN_RESULTS", 1000) else error {
+        panic(Describe(error))
+    }
+    expect(listed == "bssid / frequency\n")
+    match control.Request("STATUS", 50) {
+        Ok(found): panic("an answer came from nowhere")
+        Err(error): expect(Describe(error) == "wpa_supplicant did not answer")
+    }
+    const started = "P2P-GROUP-STARTED p2p-wlan0-0 GO ssid=\"x\""
+    answer(server, control.Local, "<3>" + started)
+    const event = control.Next(1000) else error {
+        panic(Describe(error))
+    }
+    match event {
+        Some(found): expect(EventText(found) == started)
+        None: panic("no event")
+    }
+    const nothing = control.Next(20) else error {
+        panic(Describe(error))
+    }
+    match nothing {
+        Some(found): panic("an event came from nowhere")
+        None: {}
+    }
+    const local = text.Copy(control.Local)
+    control.Close()
+    const still = fs.Exists(local) else {
+        panic("cannot look")
+    }
+    expect(!still)
+    control.Close()
+    linux.CloseDescriptor(server)
+}
+
+test "a device that is not there cannot be opened" {
+    const dir = scratch("missing")
+    match Open(dir, "wlan9", "test") {
+        Ok(found): panic("a missing device was opened")
+        Err(error): expect(Describe(error) != "")
+    }
+    expect(Devices(dir, "").Len() == 0)
+}
+
+test "fields are read from event lines as wpa_supplicant writes them" {
+    const line = "<3>P2P-GROUP-STARTED p2p-wlan0-0 GO " +
+        "ssid=\"DIRECT-x7 Sinty Core\" " +
+        "freq=5180 passphrase=\"k3Hd9aQp\" go_dev_addr=02:00:00:00:01:00"
+    expect(IsEvent(line) && !IsEvent("OK"))
+    expect(Field(line, "ssid") == "DIRECT-x7 Sinty Core")
+    expect(Field(line, "freq") == "5180")
+    expect(Field(line, "passphrase") == "k3Hd9aQp")
+    expect(Field(line, "go_dev_addr") == "02:00:00:00:01:00")
+    expect(Field(line, "missing") == "")
+    expect(Field(" broken=\"open", "broken") == "")
+    expect(EventText("OK") == "OK")
+}

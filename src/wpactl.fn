@@ -1,0 +1,234 @@
+package wpactl
+
+import linux
+import std.bytes
+import std.format
+import std.fs
+import std.text
+import texts
+
+// Why talking to wpa_supplicant failed.
+enum Error {
+    // No answer came in time.
+    NoAnswer
+    // The answer was not `OK`; it holds the answer.
+    Refused(answer String)
+    // The socket failed.
+    System(error linux.Error)
+}
+
+// Words an error for a person.
+fn Describe(error Error) String {
+    match error {
+        NoAnswer: "wpa_supplicant did not answer"
+        Refused(answer): "wpa_supplicant refused: " + answer
+        System(failure): linux.ErrorText(linux.ErrorNumber(failure))
+    }
+}
+
+fn isSocket(path String) bool {
+    const found = linux.LinkStatus(path) else {
+        return false
+    }
+    (found.Mode & 61440) == 49152
+}
+
+// Lists the control sockets in a folder whose names start with a prefix,
+// sorted, leaving out names that start with a dot, which are the other
+// end of a client.
+fn Devices(dir String, prefix String) texts.List {
+    var out = texts.NewList()
+    const opened = fs.OpenDir(dir) else {
+        return out
+    }
+    var reader = opened
+    while true {
+        const next = reader.Next() else {
+            break
+        }
+        const name = match next {
+            Some(found): found
+            None: {
+                break
+            }
+        }
+        if text.StartsWith(name, ".") || !text.StartsWith(name, prefix) continue
+        if isSocket(dir + "/" + name) {
+            out.Append($name)
+        }
+    }
+    match reader.Close() {
+        Ok(closed): {}
+        // A listing that would not close was read all the same.
+        Err(problem): {}
+    }
+    out.Sorted()
+}
+
+// Tells whether a message is an event rather than an answer: events
+// start with their priority, as `<3>`.
+fn IsEvent(message String) bool {
+    text.StartsWith(message, "<")
+}
+
+// Returns an event without its priority.
+fn EventText(message String) String {
+    if !IsEvent(message) return text.Copy(message)
+    const parts = texts.Cut(message, ">")
+    if !parts.Found return text.Copy(message)
+    text.Copy(parts.After)
+}
+
+// Returns the value of `key=value` in an event line, unquoted when it is
+// quoted, or nothing when the key is not there.
+fn Field(line String, key String) String {
+    const marker = " " + key + "="
+    const found = match text.Find(line, marker) {
+        Some(at): at
+        None: {
+            return ""
+        }
+    }
+    const start = found + text.ByteLen(marker)
+    const rest = texts.Slice(line, start, text.ByteLen(line))
+    if text.StartsWith(rest, "\"") {
+        const inside = texts.Slice(rest, 1, text.ByteLen(rest))
+        return match text.Find(inside, "\"") {
+            Some(end): texts.Slice(inside, 0, end)
+            None: ""
+        }
+    }
+    match text.Find(rest, " ") {
+        Some(space): texts.Slice(rest, 0, space)
+        None: rest
+    }
+}
+
+// A client of one control socket: bound to a path of its own in the same
+// folder, which `Close` removes.
+struct Control {
+    socket Option<own linux.Socket>
+    descriptor i32
+    // Holds the path this end is bound to.
+    Local String
+
+    // Returns the descriptor, to watch with a poller.
+    fn Descriptor(self) i32 {
+        self.descriptor
+    }
+
+    fn send(&self, command String) Result<void, Error> {
+        const taken = replace self.socket with .None
+        const socket = match taken {
+            Some(found): found
+            None: {
+                return .Err(.System(.Invalid))
+            }
+        }
+        const sent = socket.Send(bytes.FromText(command))
+        self.socket = .Some(socket)
+        match sent {
+            Ok: .Ok
+            Err(failure): .Err(.System(failure))
+        }
+    }
+
+    fn receive(&self, milliseconds u64) Result<Option<String>, Error> {
+        const taken = replace self.socket with .None
+        const socket = match taken {
+            Some(found): found
+            None: {
+                return .Err(.System(.Invalid))
+            }
+        }
+        const got = socket.Receive(65536, milliseconds)
+        self.socket = .Some(socket)
+        match got {
+            Ok(data): .Ok(.Some(texts.Lossy(data)))
+            Err(failure): {
+                if linux.TimedOut(failure) return .Ok(.None)
+                .Err(.System(failure))
+            }
+        }
+    }
+
+    // Sends a command and returns its answer as sent, skipping the events
+    // that come before it. The whole wait is at most the given
+    // milliseconds.
+    fn Request(&self, command String, milliseconds u64) Result<String, Error> {
+        self.send(command) else error {
+            return .Err(error)
+        }
+        const deadline = linux.MonotonicMicroseconds() + milliseconds * 1000
+        while true {
+            const now = linux.MonotonicMicroseconds()
+            if now >= deadline return .Err(.NoAnswer)
+            const left = (deadline - now + 999) / 1000
+            const next = self.receive(left) else error {
+                return .Err(error)
+            }
+            const message = match next {
+                Some(found): found
+                None: {
+                    return .Err(.NoAnswer)
+                }
+            }
+            if !IsEvent(message) return .Ok(message)
+        }
+        .Err(.NoAnswer)
+    }
+
+    // Sends a command that answers `OK`.
+    fn Command(&self, command String, milliseconds u64) Result<void, Error> {
+        const answer = self.Request(command, milliseconds) else error {
+            return .Err(error)
+        }
+        const trimmed = texts.TrimSpace(answer)
+        if trimmed != "OK" return .Err(.Refused(trimmed))
+        .Ok
+    }
+
+    // Asks for the events of the device.
+    fn Attach(&self, milliseconds u64) Result<void, Error> {
+        self.Command("ATTACH", milliseconds)
+    }
+
+    // Waits up to the given milliseconds for the next message, an event
+    // when attached; nothing when none came in time.
+    fn Next(&self, milliseconds u64) Result<Option<String>, Error> {
+        self.receive(milliseconds)
+    }
+
+    // Closes the socket and removes its path.
+    fn Close(&self) void {
+        const closing = replace self.socket with .None
+        match closing {
+            Some(found): {}
+            None: {
+                return
+            }
+        }
+        self.descriptor = 0 - 1
+        // A path already gone is what closing wants.
+        discard linux.RemovePath(self.Local)
+    }
+}
+
+// Connects to the control socket of a device in a folder, from a path of
+// its own named after the program, the process and the time.
+fn Open(dir String, device String, program String) Result<own Control, Error> {
+    const process = format.U32(linux.Process())
+    const moment = format.U64(linux.MonotonicMicroseconds())
+    const local = dir + "/." + program + "-" + process + "-" + moment
+    const socket = linux.LocalDatagram(local, dir + "/" + device) else failure {
+        // A half-made socket may have left its path behind.
+        discard linux.RemovePath(local)
+        return .Err(.System(failure))
+    }
+    const descriptor = socket.Descriptor()
+    .Ok(own Control {
+        socket = .Some(socket)
+        descriptor = descriptor
+        Local = local
+    })
+}
