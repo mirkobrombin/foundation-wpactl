@@ -152,6 +152,12 @@ struct Control {
         }
     }
 
+    // Sends a command without waiting; its answer comes from `Next`, as
+    // a program with its own event loop wants.
+    fn Send(&self, command String) Result<void, Error> {
+        self.send(command)
+    }
+
     // Sends a command and returns its answer as sent, skipping the events
     // that come before it. The whole wait is at most the given
     // milliseconds.

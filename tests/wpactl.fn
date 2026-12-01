@@ -95,10 +95,12 @@ test "a request skips the events before its answer" {
         panic(Describe(error))
     }
     expect(listed == "bssid / frequency\n")
+    expect(asked(server) == "SCAN_RESULTS")
     match control.Request("STATUS", 50) {
         Ok(found): panic("an answer came from nowhere")
         Err(error): expect(Describe(error) == "wpa_supplicant did not answer")
     }
+    expect(asked(server) == "STATUS")
     const started = "P2P-GROUP-STARTED p2p-wlan0-0 GO ssid=\"x\""
     answer(server, control.Local, "<3>" + started)
     const event = control.Next(1000) else error {
@@ -114,6 +116,18 @@ test "a request skips the events before its answer" {
     match nothing {
         Some(found): panic("an event came from nowhere")
         None: {}
+    }
+    control.Send("PING") else error {
+        panic(Describe(error))
+    }
+    expect(asked(server) == "PING")
+    answer(server, control.Local, "PONG\n")
+    const pong = control.Next(1000) else error {
+        panic(Describe(error))
+    }
+    match pong {
+        Some(found): expect(found == "PONG\n" && !IsEvent(found))
+        None: panic("no answer")
     }
     const local = text.Copy(control.Local)
     control.Close()

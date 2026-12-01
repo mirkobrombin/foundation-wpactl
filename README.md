@@ -10,8 +10,9 @@ A client of the control sockets of wpa_supplicant for Foundation programs: the d
 - `Request` sends a command and returns the answer as wpa_supplicant wrote it, skipping the
   events an attached client receives meanwhile; `Command` expects `OK` and `Attach` asks for
   events.
-- `Next` waits for the next event, and `Descriptor` gives the socket to a poller for a program
-  with its own event loop. `IsEvent`, `EventText` and `Field` read event lines such as
+- `Send` sends a command without waiting and `Next` waits for the next message, an answer or
+  an event; `Descriptor` gives the socket to a poller for a program with its own event loop.
+  `IsEvent`, `EventText` and `Field` read event lines such as
   `<3>P2P-GROUP-STARTED p2p-wlan0-0 GO ssid="DIRECT-x7" freq=5180`.
 
 ## Use
